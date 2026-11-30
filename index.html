@@ -127,7 +127,7 @@
   .fchip-n{opacity:.6;font-size:11.5px;margin-left:3px}
   html,body{max-width:100%;overflow-x:hidden}
   .ptables>*,.res-cols>*,.hero-strip>*{min-width:0}
-  .settle-row{display:grid;grid-template-columns:1fr 104px 120px 170px 30px;gap:8px;align-items:center;margin-bottom:8px}
+  .settle-row{display:grid;grid-template-columns:1fr 104px 120px auto 170px 30px;gap:8px;align-items:center;margin-bottom:8px}
   .loan-row{display:grid;grid-template-columns:1fr 190px 112px 138px auto 26px;gap:8px;align-items:center;margin-bottom:8px}
   .loan-row .l-acc{grid-column:1/4}
   .loan-row input,.loan-row select{min-width:0;width:100%}
@@ -148,6 +148,7 @@
     .settle-row{grid-template-columns:1fr 1fr 30px;padding-bottom:10px;border-bottom:1px solid var(--line-soft)}
     .settle-row .s-concept{grid-column:1/-1}
     .settle-row .s-acc{grid-column:1/-1;order:5}
+    .settle-row .s-pay{grid-column:1/-1;order:6;justify-self:start}
     table.fin{font-size:13px;min-width:0 !important}
     table.fin th,table.fin td,table.fin tfoot td{padding:10px 8px}
     table.fin th{font-size:9.5px;letter-spacing:.03em}
@@ -661,6 +662,7 @@ function normalizeDB(){
   if(!db.months)db.months={};
   if(!Array.isArray(db.loans)) db.loans=[];
   if(!Array.isArray(db.abonos)) db.abonos=[]; // abonos: pagos entre ustedes que restan de lo que se deben
+  if(!Array.isArray(db.settlements)) db.settlements=[]; // «pagó todo»: para poder deshacer
   linkMovesToAccounts();
   labelCardPayMoves();
   relocateMoves();   // préstamos entre ustedes (no dependen del mes)
@@ -2174,11 +2176,91 @@ function renderEntre(){
       <p class="hint" style="margin-top:0">Cuando uno le transfiere plata al otro para pagar lo que debe (todo o una parte). Se resta del total de arriba.</p>
       <div id="abonoRows">${abonoRowsHtml()}</div>
       <button class="btn ghost sm" style="margin-top:10px" onclick="addAbono()">+ Añadir abono</button>
+    </div>
+    ${paidHistoryHtml()}`;
+}
+/* ---- «Ya me pagó»: archiva y registra la plata en la cuenta ---- */
+let settleCtx=null;
+function defaultAcc(who){ const a=(db.config.accounts||[]).find(x=>x.who===who&&x.type!=='ahorro'&&(x.cur||'COP')==='COP'); return a?a.id:''; }
+function rowShare(r){ const p=pct(); if(r.direct) return {payer:r.who==='a'?'b':'a', amt:r.amt}; return r.who==='a'?{payer:'b',amt:r.amt*p.b}:{payer:'a',amt:r.amt*p.a}; }
+function settleModal(title,payer,amt,detail){
+  const rec=payer==='a'?'b':'a';
+  openModal(`
+    <div class="modal-h"><h3>${esc(title)}</h3><button class="x" data-close>×</button></div>
+    <form onsubmit="confirmSettle(event)">
+      <p style="margin-top:0;font-size:15px"><b>${esc(whoName(payer))}</b> le pagó <b style="color:var(--ok)">${fmt(amt)}</b> a <b>${esc(whoName(rec))}</b></p>
+      ${detail?`<p class="hint" style="margin-top:-6px">${detail}</p>`:''}
+      <div class="fld"><label>¿A qué cuenta le llegó la plata a ${esc(whoName(rec))}?</label><select id="stAcc">${payerAccOptions(rec,defaultAcc(rec),'No registrar en Cuentas')}</select></div>
+      <div class="fld"><label>¿De qué cuenta salió? (${esc(whoName(payer))}) · opcional</label><select id="stPayAcc">${payerAccOptions(payer,'','No registrar')}</select></div>
+      <div class="fld"><label>Fecha</label><input type="date" id="stDate" value="${today()}"></div>
+      <button type="submit" class="btn">Marcar como pagado</button>
+    </form>`);
+}
+function openSettleRow(key,i){
+  const r=(db.months[key]||{}).settle[i]; if(!r) return;
+  const sh=rowShare(r); settleCtx={kind:'row',key,id:r.id||(r.id=uid()),payer:sh.payer,amt:sh.amt};
+  settleModal('Gasto pagado',sh.payer,sh.amt, r.direct?esc(r.concept||'Deuda directa'):`Su parte de «${esc(r.concept||'gasto')}» (${fmt(r.amt)})`);
+}
+function openSettleAll(){
+  const s=netSaldo(); if(Math.abs(s)<1) return;
+  settleCtx={kind:'all',payer:s>0?'b':'a',amt:Math.abs(s)};
+  settleModal('Pagó todo',settleCtx.payer,settleCtx.amt,'Se archivan todos los gastos, préstamos y abonos pendientes. Puedes deshacerlo en «Ya pagados».');
+}
+function settleMoves(idBase,payer,amt,date,acc,payAcc,label){
+  const rec=payer==='a'?'b':'a';
+  if(acc) upsertLinkedMove('P-'+idBase, rec, date.slice(0,7), {date, desc:`${whoName(payer)} me pagó · ${label}`, cat:'Otros', sub:'Otros', acc, dir:1, amt, settleLink:true});
+  else removeMoveById('P-'+idBase);
+  if(payAcc) upsertLinkedMove('PP-'+idBase, payer, date.slice(0,7), {date, desc:`Le pagué a ${whoName(rec)} · ${label}`, cat:'Otros', sub:'Otros', acc:payAcc, dir:-1, amt, settleLink:true});
+  else removeMoveById('PP-'+idBase);
+}
+function confirmSettle(e){
+  e.preventDefault(); const c=settleCtx; if(!c) return;
+  const acc=document.getElementById('stAcc').value, payAcc=document.getElementById('stPayAcc').value, date=document.getElementById('stDate').value||today();
+  if(c.kind==='row'){
+    const r=(db.months[c.key].settle||[]).find(x=>x.id===c.id); if(!r) return;
+    Object.assign(r,{settled:true,settledDate:date,settledAmt:c.amt});
+    settleMoves(r.id,c.payer,c.amt,date,acc,payAcc,r.concept||'gasto');
+  } else {
+    const st={id:uid(),date,amt:c.amt,payer:c.payer,rows:[],loans:[],abonos:[]};
+    Object.keys(db.months).filter(k=>k<=curMonthKey).forEach(k=>(db.months[k].settle||[]).forEach(r=>{ if(r.amt>0&&!r.settled){ if(!r.id) r.id=uid(); Object.assign(r,{settled:true,settledDate:date,settledBy:st.id}); st.rows.push([k,r.id]); } }));
+    pendingLoans().forEach(l=>{ l.paid=true; l.paidDate=date; l.settledBy=st.id; st.loans.push(l.id); });
+    abonosHasta().forEach(a=>{ a.settled=true; a.settledBy=st.id; st.abonos.push(a.id); });
+    if(!Array.isArray(db.settlements)) db.settlements=[];
+    db.settlements.push(st);
+    settleMoves(st.id,c.payer,c.amt,date,acc,payAcc,'todo lo pendiente');
+  }
+  settleCtx=null; save(); closeModal(); renderEntre();
+}
+function undoSettleRow(key,id){
+  const r=(db.months[key].settle||[]).find(x=>x.id===id); if(!r) return;
+  delete r.settled; delete r.settledDate; delete r.settledAmt; delete r.settledBy;
+  removeMoveById('P-'+id); removeMoveById('PP-'+id); save(); renderEntre();
+}
+function undoSettlement(id){
+  const st=(db.settlements||[]).find(x=>x.id===id); if(!st) return;
+  st.rows.forEach(([k,rid])=>{ const r=((db.months[k]||{}).settle||[]).find(x=>x.id===rid); if(r){ delete r.settled; delete r.settledDate; delete r.settledBy; } });
+  st.loans.forEach(lid=>{ const l=db.loans.find(x=>x.id===lid); if(l){ l.paid=false; delete l.paidDate; delete l.settledBy; } });
+  st.abonos.forEach(aid=>{ const a=(db.abonos||[]).find(x=>x.id===aid); if(a){ delete a.settled; delete a.settledBy; } });
+  removeMoveById('P-'+id); removeMoveById('PP-'+id);
+  db.settlements=db.settlements.filter(x=>x.id!==id); save(); renderEntre();
+}
+function paidHistoryHtml(){
+  const items=[];
+  (db.settlements||[]).forEach(st=>items.push({date:st.date, html:`<b>Pagó todo</b> · ${esc(whoName(st.payer))} pagó ${fmt(st.amt)} <span style="color:var(--ink-faint)">(${st.rows.length+st.loans.length} ítems)</span>`, undo:`undoSettlement('${st.id}')`}));
+  Object.entries(db.months).forEach(([k,mo])=>(mo.settle||[]).forEach(r=>{ if(r.settled&&!r.settledBy) items.push({date:r.settledDate||'', html:`${esc(r.concept||'Gasto')} · ${esc(whoName(rowShare(r).payer))} pagó ${fmt(r.settledAmt||rowShare(r).amt)}`, undo:`undoSettleRow('${k}','${r.id}')`}); }));
+  if(!items.length) return '';
+  items.sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+  return `<div class="block-label" style="margin-top:30px">Ya pagados</div>
+    <div class="card" style="padding:18px 22px;max-width:760px">
+      ${items.slice(0,15).map(it=>`<div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;padding:7px 0;border-bottom:1px solid var(--line-soft)">
+        <span>${it.html}${it.date?` <span style="color:var(--ink-faint);font-size:11.5px">· ${esc(it.date.slice(8,10)+'/'+it.date.slice(5,7))}</span>`:''}</span>
+        <button onclick="${it.undo}" style="background:none;border:none;color:var(--ink-faint);cursor:pointer;font-size:12px;white-space:nowrap">deshacer</button>
+      </div>`).join('')}
     </div>`;
 }
 /* ---- abonos ---- */
 function abonoRowsHtml(){
-  const A=(db.abonos||[]).slice().sort((x,y)=>(y.date||'').localeCompare(x.date||''));
+  const A=(db.abonos||[]).filter(a=>!a.settled).slice().sort((x,y)=>(y.date||'').localeCompare(x.date||''));
   if(!A.length) return '<p class="hint">Todavía no hay abonos.</p>';
   const nA=whoName('a'), nB=whoName('b');
   const st='padding:9px 11px;border:1px solid var(--line);border-radius:9px;font-size:13.5px;background:var(--bg);color:var(--ink)';
@@ -2263,7 +2345,7 @@ function loanRowsHtml(){
     </div>`).join('');
 }
 function paidLoansHtml(){
-  const P=(db.loans||[]).filter(l=>l.paid).sort((a,b)=>(b.paidDate||'').localeCompare(a.paidDate||'')).slice(0,6);
+  const P=(db.loans||[]).filter(l=>l.paid&&!l.settledBy).sort((a,b)=>(b.paidDate||'').localeCompare(a.paidDate||'')).slice(0,6);
   if(!P.length) return '';
   return `<div style="margin-top:18px;border-top:1px solid var(--line-soft);padding-top:12px">
     <div class="hint" style="margin:0 0 6px">Ya pagados (últimos)</div>
@@ -2298,14 +2380,18 @@ function unpayLoan(id){ const l=db.loans.find(x=>x.id===id); if(!l)return; l.pai
 function delLoan(id){ const l=db.loans.find(x=>x.id===id); if(l&&l.amt>0&&!confirm('¿Borrar este préstamo? Si ya lo pagaron, mejor usa «✓ Pagado».'))return; removeMoveById('L-'+id); removeMoveById('LB-'+id); db.loans=db.loans.filter(x=>x.id!==id); save(); renderEntre(); }
 function calcRowsHtml(){
   const rows=M().settle;
-  if(!rows.length) return '<p class="hint">Aún no hay gastos. Pulsa «Añadir gasto», o aparecerán solos cuando pagues una tarjeta completa.</p>';
+  if(!rows.filter(r=>!r.settled).length) return '<p class="hint">No hay gastos pendientes. Pulsa «Añadir gasto», o aparecerán solos cuando pagues una tarjeta completa.</p>';
   return rows.map((r,i)=>{
+    if(r.settled) return '';   // ya pagado: queda en «Ya pagados»
     if(r.direct){
       const deudor=r.who==='a'?whoName('b'):whoName('a');
-      return `<div style="display:grid;grid-template-columns:1fr auto 30px;gap:8px;align-items:center;margin-bottom:8px;padding:10px 12px;background:var(--ambos-soft);border-radius:10px">
+      return `<div style="display:grid;grid-template-columns:1fr 30px;gap:6px 8px;align-items:center;margin-bottom:8px;padding:10px 12px;background:var(--ambos-soft);border-radius:10px">
         <span style="font-size:13px"><b>${esc(r.concept||'Deuda directa')}</b><br><span style="font-size:11px;color:var(--ambos-ink)">${esc(deudor)} debe este monto completo · no se reparte</span></span>
-        <span style="font-weight:600;font-size:13.5px;text-align:right;font-variant-numeric:tabular-nums">${fmt(r.amt)}</span>
-        <button onclick="delSettle(${i})" title="Borrar cuando ya te pagó" style="background:none;border:none;color:var(--ink-faint);cursor:pointer;font-size:16px">×</button>
+        <button onclick="delSettle(${i})" title="Borrar" style="background:none;border:none;color:var(--ink-faint);cursor:pointer;font-size:16px">×</button>
+        <div style="grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <span style="font-weight:600;font-size:14px;font-variant-numeric:tabular-nums">${fmt(r.amt)}</span>
+          <button class="btn ghost sm" style="padding:5px 12px" onclick="openSettleRow('${curMonthKey}',${i})">✓ Pagado</button>
+        </div>
       </div>`;
     }
     return `<div class="settle-row">
@@ -2315,6 +2401,7 @@ function calcRowsHtml(){
         <option value="b"${r.who==='b'?' selected':''}>${esc(whoName('b'))}</option>
       </select>
       <input inputmode="decimal" value="${r.amt?r.amt.toLocaleString('es-CO',{maximumFractionDigits:2}):''}" placeholder="Valor" oninput="moneyInput(this)" onchange="editSettle(${i},'amt',this.value)" style="padding:9px 11px;border:1px solid var(--line);border-radius:9px;font-size:13.5px;background:var(--bg);color:var(--ink);text-align:right;font-variant-numeric:tabular-nums">
+      <button class="btn ghost sm s-pay" onclick="openSettleRow('${curMonthKey}',${i})" title="Ya le pagaron su parte de este gasto">✓ Pagado</button>
       <select class="s-acc" onchange="editSettle(${i},'acc',this.value)" title="Si eliges una cuenta, se descuenta de su saldo. Déjalo en «no descontar» si ya lo anotaste en Cuentas." style="padding:9px 11px;border:1px solid var(--line);border-radius:9px;font-size:13px;background:var(--bg);color:var(--ink)">${payerAccOptions(r.who,r.acc,'Salió de: no descontar')}</select>
       <button onclick="delSettle(${i})" style="background:none;border:none;color:var(--ink-faint);cursor:pointer;font-size:16px">×</button>
     </div>`;
@@ -2324,13 +2411,13 @@ function calcRowsHtml(){
 function monthSettleSaldo(key){
   const mo=db.months[key]; if(!mo||!mo.settle) return 0;
   const p=pct(); let pa=0,pb=0,d=0;
-  mo.settle.filter(r=>r.amt>0).forEach(r=>{ if(r.direct){ d+= r.who==='a'?r.amt:-r.amt; } else if(r.who==='a') pa+=r.amt; else pb+=r.amt; });
+  mo.settle.filter(r=>r.amt>0&&!r.settled).forEach(r=>{ if(r.direct){ d+= r.who==='a'?r.amt:-r.amt; } else if(r.who==='a') pa+=r.amt; else pb+=r.amt; });
   return pa-(pa+pb)*p.a + d;
 }
 function prevMonthsSaldo(){ return Object.keys(db.months).filter(k=>k<curMonthKey).reduce((t,k)=>t+monthSettleSaldo(k),0); }
-function abonosHasta(){ const end=curMonthKey+'-31'; return (db.abonos||[]).filter(a=>a.amt>0&&(a.date||'')<=end); }
+function abonosHasta(){ const end=curMonthKey+'-31'; return (db.abonos||[]).filter(a=>a.amt>0&&!a.settled&&(a.date||'')<=end); }
 function calcResultHtml(){
-  const all=M().settle.filter(r=>r.amt>0);
+  const all=M().settle.filter(r=>r.amt>0&&!r.settled);
   const loans=pendingLoans().filter(l=>l.amt>0);
   const prev=prevMonthsSaldo();
   const abonos=abonosHasta();
@@ -2371,8 +2458,19 @@ function calcResultHtml(){
       ${Math.abs(prev)>=1?`<div class="row"><span class="lab">Pendiente de meses anteriores</span><span class="val">${prev>0?esc(nB):esc(nA)} debe ${fmt(Math.abs(prev))}</span></div>`:''}
       ${abonos.map(a=>`<div class="row"><span class="lab">Abono${a.concept?': '+esc(a.concept):''} <span style="font-size:11px;color:var(--ink-faint)">${esc((a.date||'').slice(8,10)+'/'+(a.date||'').slice(5,7))}</span></span><span class="val" style="color:var(--ok)">${esc(whoName(a.who))} ya pagó −${fmt(a.amt)}</span></div>`).join('')}
     </div>
-    <div style="margin-top:14px;padding:14px;background:var(--surface-2);border-radius:11px">${verdict}</div>
+    <div style="margin-top:14px;padding:14px;background:var(--surface-2);border-radius:11px">${verdict}
+      ${Math.abs(saldoA)>=1?`<div style="text-align:center;margin-top:12px"><button class="btn sm" onclick="openSettleAll()">✓ ${esc(saldoA>0?nB:nA)} ya pagó todo</button></div>`:''}
+    </div>
   </div>`;
+}
+/* saldo neto actual (positivo = b le debe a a) — lo mismo que muestra el veredicto */
+function netSaldo(){
+  const p=pct(); let s=0;
+  M().settle.filter(r=>r.amt>0&&!r.settled).forEach(r=>{ if(r.direct) s+= r.who==='a'?r.amt:-r.amt; else s+= r.who==='a'? r.amt*p.b : -r.amt*p.a; });
+  pendingLoans().filter(l=>l.amt>0).forEach(l=>{ s+= l.who==='a'?l.amt:-l.amt; });
+  s+=prevMonthsSaldo();
+  abonosHasta().forEach(a=>{ s+= a.who==='b'?-a.amt:a.amt; });
+  return s;
 }
 function refreshEntre(){ document.getElementById('calcRows').innerHTML=calcRowsHtml(); document.getElementById('calcResult').innerHTML=calcResultHtml(); }
 function addSettle(){ M().settle.push({id:uid(),concept:'',who:'a',amt:0}); save(); refreshEntre(); }
